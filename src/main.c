@@ -538,10 +538,51 @@ static void fillRound(HDC dc, const RECT *r, int radius, COLORREF fill, COLORREF
     DeleteObject(p);
 }
 
+static void outline(HDC dc, const RECT *r, int radius, COLORREF line) {
+    HPEN p = CreatePen(PS_SOLID, S(2), line);
+    HGDIOBJ op = SelectObject(dc, p), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, r->left, r->top, r->right, r->bottom, radius, radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(p);
+}
+
 static void text(HDC dc, HFONT f, COLORREF c, const wchar_t *s, RECT *r, UINT flags) {
     SelectObject(dc, f);
     SetTextColor(dc, c);
     DrawTextW(dc, s, -1, r, flags | DT_NOPREFIX);
+}
+
+/* Shorter names for the tiles: "AMD Ryzen 5 8400F 6-Core Processor" -> "Ryzen 5 8400F", "NVIDIA GeForce RTX 4060" ->
+   "GeForce RTX 4060". Only the window shows these; FrameLab still receives the full names. */
+static void cutWord(wchar_t *s, const wchar_t *w) {
+    wchar_t *p;
+    size_t n = wcslen(w);
+    while ((p = wcsstr(s, w)) != NULL) memmove(p, p + n, (wcslen(p + n) + 1) * sizeof(wchar_t));
+}
+
+static void shortName(wchar_t *out, size_t cap, const wchar_t *in) {
+    wcsncpy(out, in, cap - 1);
+    out[cap - 1] = L'\0';
+    cutWord(out, L"(R)");
+    cutWord(out, L"(TM)");
+    cutWord(out, L"(tm)");
+    wchar_t *p = wcsstr(out, L"-Core Processor");
+    if (p) { while (p > out && p[-1] != L' ') p--; *p = L'\0'; }
+    if ((p = wcsstr(out, L" Processor")) != NULL) *p = L'\0';
+    if ((p = wcsstr(out, L" CPU @")) != NULL) *p = L'\0';
+    if ((p = wcsstr(out, L" with Radeon")) != NULL) *p = L'\0';
+    if ((p = wcsstr(out, L" w/ Radeon")) != NULL) *p = L'\0';
+    if ((p = wcsstr(out, L"Gen Intel ")) != NULL) memmove(out, p + 10, (wcslen(p + 10) + 1) * sizeof(wchar_t));
+    if (wcsstr(out, L"Arc") && (p = wcsstr(out, L" Graphics")) != NULL && p[9] == L'\0') *p = L'\0';
+    const wchar_t *vendors[] = { L"AMD ", L"NVIDIA ", L"Intel " };
+    for (int i = 0; i < 3; i++) {
+        size_t n = wcslen(vendors[i]);
+        if (wcsncmp(out, vendors[i], n) == 0 && out[n]) memmove(out, out + n, (wcslen(out + n) + 1) * sizeof(wchar_t));
+    }
+    size_t len = wcslen(out);
+    while (len && out[len - 1] == L' ') out[--len] = L'\0';
+    if (!len) { wcsncpy(out, in, cap - 1); out[cap - 1] = L'\0'; }
 }
 
 static void tile(HDC dc, int x, int y, int w, const wchar_t *label, const wchar_t *value, BOOL ready) {
@@ -598,15 +639,17 @@ static void paint(HWND hwnd) {
     /* Spec tiles, 2 × 2 */
     BOOL ready = app.haveSpecs != 0;
     const Specs *s = &app.specs;
-    wchar_t gpu[400] = L"", ram[32], res[48];
+    wchar_t gpu[400] = L"", cpu[128], one[128], ram[32], res[48];
     for (int i = 0; i < s->gpuCount; i++) {
         if (i) wcscat(gpu, L" + ");
-        wcsncat(gpu, s->gpu[i], 127);
+        shortName(one, ARRAYSIZE(one), s->gpu[i]);
+        wcsncat(gpu, one, 127);
     }
+    shortName(cpu, ARRAYSIZE(cpu), s->cpu);
     if (s->ramGB > 0) swprintf(ram, ARRAYSIZE(ram), L"%d GB", s->ramGB); else wcscpy(ram, t->unknown);
     if (s->width > 0) swprintf(res, ARRAYSIZE(res), L"%d × %d", s->width, s->height); else wcscpy(res, t->unknown);
     int tw = (app.rTiles.right - app.rTiles.left - S(8)) / 2, ty = app.rTiles.top, tx = app.rTiles.left;
-    tile(dc, tx, ty, tw, t->cpu, ready ? (s->cpu[0] ? s->cpu : t->unknown) : L"…", ready);
+    tile(dc, tx, ty, tw, t->cpu, ready ? (s->cpu[0] ? cpu : t->unknown) : L"…", ready);
     tile(dc, tx + tw + S(8), ty, tw, t->gpu, ready ? (gpu[0] ? gpu : t->unknown) : L"…", ready);
     tile(dc, tx, ty + S(62), tw, t->ram, ready ? ram : L"…", ready);
     tile(dc, tx + tw + S(8), ty + S(62), tw, t->res, ready ? res : L"…", ready);
@@ -627,6 +670,8 @@ static LRESULT drawButton(NMCUSTOMDRAW *cd) {
     HDC dc = cd->hdc;
     RECT r = cd->rc;
     BOOL hot = (cd->uItemState & CDIS_HOT) != 0, focus = (cd->uItemState & CDIS_FOCUS) != 0;
+    /* Focus shows only after keyboard use (Windows hides it after a mouse click), as a gold outline, never the XOR dots. */
+    if (focus && (SendMessageW(cd->hdr.hwndFrom, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) focus = FALSE;
     HBRUSH page = CreateSolidBrush(C_PAGE);
     FillRect(dc, &r, page);
     DeleteObject(page);
@@ -638,7 +683,7 @@ static LRESULT drawButton(NMCUSTOMDRAW *cd) {
         COLORREF c = hot ? C_GOLD_HOT : C_GOLD;
         fillRound(dc, &r, S(12), c, c);
         text(dc, app.fButton, C_INK, label, &r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-        if (focus) { InflateRect(&r, -S(3), -S(3)); DrawFocusRect(dc, &r); }
+        if (focus) { InflateRect(&r, -S(3), -S(3)); outline(dc, &r, S(10), C_INK); }
     } else if (id == ID_STATS) {
         BOOL on = SendMessageW(cd->hdr.hwndFrom, BM_GETCHECK, 0, 0) == BST_CHECKED;
         int box = S(18), top = r.top + (r.bottom - r.top - box) / 2;
@@ -657,10 +702,10 @@ static LRESULT drawButton(NMCUSTOMDRAW *cd) {
         int th = textHeight(app.fBody, label, tr.right - tr.left);
         if (th < tr.bottom - tr.top) tr.top += (tr.bottom - tr.top - th) / 2;
         text(dc, app.fBody, C_TEXT, label, &tr, DT_WORDBREAK);
-        if (focus) DrawFocusRect(dc, &r);
+        if (focus) { RECT o = b; InflateRect(&o, S(3), S(3)); outline(dc, &o, S(9), C_GOLD); }
     } else if (id == ID_PRIVACY) {
         text(dc, app.fBody, hot ? C_GOLD_HOT : C_GOLD, label, &r, DT_SINGLELINE | DT_VCENTER);
-        if (focus) DrawFocusRect(dc, &r);
+        if (focus) { RECT u = { r.left, r.bottom - S(2), r.right, r.bottom }; HBRUSH g = CreateSolidBrush(C_GOLD); FillRect(dc, &u, g); DeleteObject(g); }
     }
     return CDRF_SKIPDEFAULT;
 }
