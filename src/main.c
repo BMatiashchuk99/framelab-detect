@@ -14,6 +14,10 @@
  * Only model names and sizes are read: no serial numbers, MAC addresses, user or computer names, installed
  * software. Nothing is written to disk or the registry.
  *
+ * The window is FrameLab's own (since 1.3.0): graphite page, gold accents and four spec tiles, like the site. Buttons
+ * stay real Windows controls (keyboard, screen readers), only drawn in these colours; the title bar turns dark where
+ * Windows allows it. If the window cannot be created, a plain message box shows the result instead.
+ *
  * Optional statistics: the window has a "Send anonymous hardware statistics" checkbox, unticked by default
  * (STATS_DEFAULT_ON). Only if the user ticks it are the same values sent once more, without the code, to
  * <site>/api/detect-stats when the window closes. Ticking or unticking it stops the countdown, so there is time
@@ -41,13 +45,13 @@
 #define CODE_LEN 16
 #define CLOSE_AFTER_MS 8000
 #define STATS_DEFAULT_ON 0 /* statistics need an explicit tick (GDPR consent; SignPath: nothing sent unless requested) */
-#define USER_AGENT L"FrameLab-Detect/1.2"
+#define USER_AGENT L"FrameLab-Detect/1.3"
 
 typedef enum { L_EN, L_UK, L_DE, L_RU } Lang;
 
 typedef struct {
     const wchar_t *title, *scanning, *sending, *done, *doneBrowser, *failed, *cpu, *gpu, *ram, *res, *unknown,
-        *closing, *footer, *privacy, *stats;
+        *closing, *footer, *privacy, *stats, *close;
 } Text;
 
 static const Text TEXT[] = {
@@ -60,6 +64,7 @@ static const Text TEXT[] = {
         L"Only model names and sizes are sent, no personal data. Nothing is installed or stored.",
         L"Privacy policy",
         L"Send anonymous hardware statistics",
+        L"Close",
     },
     [L_UK] = {
         L"FrameLab Detect", L"Скануємо ваш ПК…", L"Передаємо на FrameLab…",
@@ -70,6 +75,7 @@ static const Text TEXT[] = {
         L"Передаються лише назви моделей і обсяги, без особистих даних. Нічого не встановлюється й не зберігається.",
         L"Політика конфіденційності",
         L"Надсилати анонімну статистику заліза",
+        L"Закрити",
     },
     [L_DE] = {
         L"FrameLab Detect", L"Ihr PC wird gescannt…", L"Wird an FrameLab gesendet…",
@@ -80,6 +86,7 @@ static const Text TEXT[] = {
         L"Gesendet werden nur Modellnamen und Größen, keine persönlichen Daten. Nichts wird installiert oder gespeichert.",
         L"Datenschutzerklärung",
         L"Anonyme Hardware-Statistik senden",
+        L"Schließen",
     },
     [L_RU] = {
         L"FrameLab Detect", L"Сканируем ваш ПК…", L"Передаём на FrameLab…",
@@ -90,6 +97,7 @@ static const Text TEXT[] = {
         L"Передаются только названия моделей и объёмы, без личных данных. Ничего не устанавливается и не сохраняется.",
         L"Политика конфиденциальности",
         L"Отправлять анонимную статистику железа",
+        L"Закрыть",
     },
 };
 
@@ -364,19 +372,49 @@ static BOOL postWithRetry(const Request *r, const wchar_t *body) {
     return FALSE;
 }
 
-/* ---------- window: a task dialog with a progress bar, updated by a worker thread ---------- */
+/* ---------- window: FrameLab's own dark window (graphite, gold, spec tiles), updated by a worker thread ---------- */
+
+#define ID_STATS 101
+#define ID_CLOSE 102
+#define ID_PRIVACY 103
+#define WM_APP_UPDATE (WM_APP + 1)
+#define TIMER_TICK 1
+
+/* FrameLab colours (site redesign 2026-12) */
+#define C_PAGE RGB(12, 13, 16)
+#define C_TILE RGB(22, 24, 29)
+#define C_TILE_LINE RGB(34, 37, 44)
+#define C_TEXT RGB(242, 242, 238)
+#define C_SOFT RGB(199, 202, 208)
+#define C_MUTED RGB(154, 159, 168)
+#define C_GOLD RGB(232, 185, 49)
+#define C_GOLD_HOT RGB(240, 199, 84)
+#define C_INK RGB(12, 13, 16)
+#define C_TRACK RGB(34, 37, 44)
+#define C_BOX RGB(91, 96, 107)
+#define C_ERROR RGB(255, 138, 122)
+
+typedef enum { S_SCANNING, S_SENDING, S_DONE, S_FAILED } State;
 
 typedef struct {
     Request req;
     const Text *t;
     Specs specs;
-    HWND dialog;
-    volatile LONG finishedAt; /* dialog tick count when the work ended, 0 while running */
-    volatile LONG failed;
+    HWND hwnd, stats, closeBtn, privacy;
+    HICON icon, iconSmall, logo;
+    HFONT fBrand, fHeading, fLabel, fValue, fBody, fButton;
+    int dpi;
+    volatile LONG state;
+    volatile LONG haveSpecs;
+    volatile LONG finishedAt; /* tick count when the work ended, 0 while running */
     volatile LONG holdOpen;   /* the user touched the statistics checkbox: no automatic closing */
-    wchar_t content[2048];
-    wchar_t heading[256];
-    wchar_t privacyLink[512]; /* <a href="…/privacy">…</a>, shown in the footer */
+    BOOL statsChecked;        /* read when the window closes */
+    const wchar_t *heading;
+    int marquee;              /* moving part of the progress bar while scanning, 0..1000 */
+    int height;               /* client height for the current layout */
+    RECT rHeading, rBar, rTiles, rNote, rFooter;
+    wchar_t note[128];
+    wchar_t privacyUrl[300];
 } App;
 
 static App app;
@@ -386,6 +424,7 @@ static void line(wchar_t *out, size_t cap, const wchar_t *label, const wchar_t *
     swprintf(out + n, cap - n, L"%ls: %ls\n", label, value);
 }
 
+/* Plain-text summary for the message-box fallback. */
 static void describe(wchar_t *out, size_t cap, const Specs *s, const Text *t) {
     wchar_t value[64];
     out[0] = L'\0';
@@ -398,8 +437,238 @@ static void describe(wchar_t *out, size_t cap, const Specs *s, const Text *t) {
     line(out, cap, t->res, value);
 }
 
-static void setText(int element, const wchar_t *text) {
-    if (app.dialog) SendMessageW(app.dialog, TDM_SET_ELEMENT_TEXT, (WPARAM)element, (LPARAM)text);
+static int S(int px) { return MulDiv(px, app.dpi, 96); }
+
+static int windowDpi(HWND hwnd) {
+    typedef UINT(WINAPI * GetDpiForWindowFn)(HWND);
+    GetDpiForWindowFn fn = (GetDpiForWindowFn)(void (*)(void))GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    if (fn && hwnd) return (int)fn(hwnd);
+    HDC dc = GetDC(NULL);
+    int dpi = GetDeviceCaps(dc, LOGPIXELSY);
+    ReleaseDC(NULL, dc);
+    return dpi > 0 ? dpi : 96;
+}
+
+static HFONT font(int px, int weight) {
+    return CreateFontW(-S(px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+}
+
+static void makeFonts(void) {
+    HFONT *all[] = { &app.fBrand, &app.fHeading, &app.fLabel, &app.fValue, &app.fBody, &app.fButton };
+    for (size_t i = 0; i < ARRAYSIZE(all); i++) if (*all[i]) DeleteObject(*all[i]);
+    app.fBrand = font(15, FW_BOLD);
+    app.fHeading = font(21, FW_BOLD);
+    app.fLabel = font(12, FW_NORMAL);
+    app.fValue = font(14, FW_SEMIBOLD);
+    app.fBody = font(13, FW_NORMAL);
+    app.fButton = font(14, FW_SEMIBOLD);
+    if (app.logo) DestroyIcon(app.logo);
+    app.logo = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, S(22), S(22), LR_DEFAULTCOLOR);
+    SendMessageW(app.stats, WM_SETFONT, (WPARAM)app.fBody, FALSE);
+    SendMessageW(app.closeBtn, WM_SETFONT, (WPARAM)app.fButton, FALSE);
+    SendMessageW(app.privacy, WM_SETFONT, (WPARAM)app.fBody, FALSE);
+}
+
+static int textHeight(HFONT f, const wchar_t *s, int width) {
+    HDC dc = GetDC(app.hwnd);
+    HGDIOBJ old = SelectObject(dc, f);
+    RECT r = { 0, 0, width, 0 };
+    DrawTextW(dc, s, -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, old);
+    ReleaseDC(app.hwnd, dc);
+    return r.bottom;
+}
+
+static int textWidth(HFONT f, const wchar_t *s) {
+    HDC dc = GetDC(app.hwnd);
+    HGDIOBJ old = SelectObject(dc, f);
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(dc, s, (int)wcslen(s), &sz);
+    SelectObject(dc, old);
+    ReleaseDC(app.hwnd, dc);
+    return sz.cx;
+}
+
+/* Places everything for the current text and DPI; the window grows or shrinks with the heading. */
+static void layout(BOOL resize) {
+    const int W = S(460), pad = S(20), inner = W - 2 * pad;
+    int y = S(60);
+    int h = textHeight(app.fHeading, app.heading, inner);
+    SetRect(&app.rHeading, pad, y, W - pad, y + h);
+    y += h + S(14);
+    SetRect(&app.rBar, pad, y, W - pad, y + S(6));
+    y += S(6) + S(16);
+    SetRect(&app.rTiles, pad, y, W - pad, y + 2 * S(54) + S(8));
+    y = app.rTiles.bottom + S(14);
+    SetRect(&app.rNote, pad, y, W - pad, y + textHeight(app.fBody, L"0", inner));
+    y = app.rNote.bottom + S(14);
+
+    const int btnW = textWidth(app.fButton, app.t->close) + S(40), btnH = S(40);
+    MoveWindow(app.closeBtn, W - pad - btnW, y, btnW, btnH, FALSE);
+    MoveWindow(app.stats, pad, y, inner - btnW - S(12), btnH, FALSE);
+    y += btnH + S(14);
+    wchar_t foot[512];
+    swprintf(foot, ARRAYSIZE(foot), L"%ls", app.t->footer);
+    int fh = textHeight(app.fBody, foot, inner);
+    SetRect(&app.rFooter, pad, y, W - pad, y + fh);
+    y += fh + S(4);
+    int lw = textWidth(app.fBody, app.t->privacy) + S(4);
+    MoveWindow(app.privacy, pad, y, lw, S(22), FALSE);
+    y += S(22) + S(18);
+    app.height = y;
+
+    if (resize) {
+        RECT wr = { 0, 0, W, app.height };
+        DWORD style = (DWORD)GetWindowLongPtrW(app.hwnd, GWL_STYLE), ex = (DWORD)GetWindowLongPtrW(app.hwnd, GWL_EXSTYLE);
+        AdjustWindowRectEx(&wr, style, FALSE, ex);
+        SetWindowPos(app.hwnd, NULL, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    InvalidateRect(app.hwnd, NULL, FALSE);
+}
+
+static void fillRound(HDC dc, const RECT *r, int radius, COLORREF fill, COLORREF line) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, line);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, r->left, r->top, r->right, r->bottom, radius, radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+}
+
+static void text(HDC dc, HFONT f, COLORREF c, const wchar_t *s, RECT *r, UINT flags) {
+    SelectObject(dc, f);
+    SetTextColor(dc, c);
+    DrawTextW(dc, s, -1, r, flags | DT_NOPREFIX);
+}
+
+static void tile(HDC dc, int x, int y, int w, const wchar_t *label, const wchar_t *value, BOOL ready) {
+    RECT r = { x, y, x + w, y + S(54) };
+    fillRound(dc, &r, S(14), C_TILE, C_TILE_LINE);
+    RECT l = { x + S(14), y + S(9), x + w - S(12), y + S(26) };
+    text(dc, app.fLabel, C_MUTED, label, &l, DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT v = { x + S(14), y + S(26), x + w - S(12), y + S(48) };
+    text(dc, app.fValue, ready ? C_TEXT : C_BOX, value, &v, DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+static void paint(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC wdc = BeginPaint(hwnd, &ps);
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bmp = CreateCompatibleBitmap(wdc, cr.right, cr.bottom);
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    HBRUSH page = CreateSolidBrush(C_PAGE);
+    FillRect(dc, &cr, page);
+    DeleteObject(page);
+    SetBkMode(dc, TRANSPARENT);
+    const Text *t = app.t;
+    const int pad = S(20);
+
+    /* Brand row: the flask icon, "Frame" + gold "Lab" + " Detect" */
+    if (app.logo) DrawIconEx(dc, pad, S(18), app.logo, S(22), S(22), 0, NULL, DI_NORMAL);
+    int x = pad + S(32);
+    const wchar_t *parts[] = { L"Frame", L"Lab", L" Detect" };
+    COLORREF colours[] = { C_TEXT, C_GOLD, C_TEXT };
+    for (int i = 0; i < 3; i++) {
+        RECT r = { x, S(18), x + S(200), S(40) };
+        text(dc, app.fBrand, colours[i], parts[i], &r, DT_SINGLELINE | DT_VCENTER);
+        x += textWidth(app.fBrand, parts[i]);
+    }
+
+    LONG state = app.state;
+    text(dc, app.fHeading, state == S_FAILED ? C_ERROR : C_TEXT, app.heading, &app.rHeading, DT_WORDBREAK);
+
+    /* Progress: a moving gold segment while scanning, full when done, red when it failed */
+    fillRound(dc, &app.rBar, S(6), C_TRACK, C_TRACK);
+    RECT fill = app.rBar;
+    int bw = app.rBar.right - app.rBar.left;
+    if (state == S_SCANNING || state == S_SENDING) {
+        int seg = bw * 35 / 100;
+        fill.left = app.rBar.left + (bw + seg) * app.marquee / 1000 - seg;
+        fill.right = fill.left + seg;
+        if (fill.left < app.rBar.left) fill.left = app.rBar.left;
+        if (fill.right > app.rBar.right) fill.right = app.rBar.right;
+    }
+    if (fill.right > fill.left) fillRound(dc, &fill, S(6), state == S_FAILED ? C_ERROR : C_GOLD, state == S_FAILED ? C_ERROR : C_GOLD);
+
+    /* Spec tiles, 2 × 2 */
+    BOOL ready = app.haveSpecs != 0;
+    const Specs *s = &app.specs;
+    wchar_t gpu[400] = L"", ram[32], res[48];
+    for (int i = 0; i < s->gpuCount; i++) {
+        if (i) wcscat(gpu, L" + ");
+        wcsncat(gpu, s->gpu[i], 127);
+    }
+    if (s->ramGB > 0) swprintf(ram, ARRAYSIZE(ram), L"%d GB", s->ramGB); else wcscpy(ram, t->unknown);
+    if (s->width > 0) swprintf(res, ARRAYSIZE(res), L"%d × %d", s->width, s->height); else wcscpy(res, t->unknown);
+    int tw = (app.rTiles.right - app.rTiles.left - S(8)) / 2, ty = app.rTiles.top, tx = app.rTiles.left;
+    tile(dc, tx, ty, tw, t->cpu, ready ? (s->cpu[0] ? s->cpu : t->unknown) : L"…", ready);
+    tile(dc, tx + tw + S(8), ty, tw, t->gpu, ready ? (gpu[0] ? gpu : t->unknown) : L"…", ready);
+    tile(dc, tx, ty + S(62), tw, t->ram, ready ? ram : L"…", ready);
+    tile(dc, tx + tw + S(8), ty + S(62), tw, t->res, ready ? res : L"…", ready);
+
+    text(dc, app.fBody, C_SOFT, app.note, &app.rNote, DT_SINGLELINE | DT_END_ELLIPSIS);
+    text(dc, app.fBody, C_MUTED, t->footer, &app.rFooter, DT_WORDBREAK);
+
+    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+/* Buttons keep their real controls (keyboard, screen readers, checkbox state) and are only drawn in FrameLab colours. */
+static LRESULT drawButton(NMCUSTOMDRAW *cd) {
+    if (cd->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    HDC dc = cd->hdc;
+    RECT r = cd->rc;
+    BOOL hot = (cd->uItemState & CDIS_HOT) != 0, focus = (cd->uItemState & CDIS_FOCUS) != 0;
+    HBRUSH page = CreateSolidBrush(C_PAGE);
+    FillRect(dc, &r, page);
+    DeleteObject(page);
+    SetBkMode(dc, TRANSPARENT);
+    wchar_t label[256];
+    GetWindowTextW(cd->hdr.hwndFrom, label, ARRAYSIZE(label));
+    UINT id = (UINT)cd->hdr.idFrom;
+    if (id == ID_CLOSE) {
+        COLORREF c = hot ? C_GOLD_HOT : C_GOLD;
+        fillRound(dc, &r, S(12), c, c);
+        text(dc, app.fButton, C_INK, label, &r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        if (focus) { InflateRect(&r, -S(3), -S(3)); DrawFocusRect(dc, &r); }
+    } else if (id == ID_STATS) {
+        BOOL on = SendMessageW(cd->hdr.hwndFrom, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        int box = S(18), top = r.top + (r.bottom - r.top - box) / 2;
+        RECT b = { r.left, top, r.left + box, top + box };
+        fillRound(dc, &b, S(6), on ? C_GOLD : C_PAGE, on ? C_GOLD : (hot ? C_MUTED : C_BOX));
+        if (on) {
+            HPEN p = CreatePen(PS_SOLID, S(2), C_INK);
+            HGDIOBJ op = SelectObject(dc, p);
+            MoveToEx(dc, b.left + S(4), b.top + S(9), NULL);
+            LineTo(dc, b.left + S(7), b.top + S(12));
+            LineTo(dc, b.left + S(14), b.top + S(5));
+            SelectObject(dc, op);
+            DeleteObject(p);
+        }
+        RECT tr = { b.right + S(10), r.top, r.right, r.bottom };
+        int th = textHeight(app.fBody, label, tr.right - tr.left);
+        if (th < tr.bottom - tr.top) tr.top += (tr.bottom - tr.top - th) / 2;
+        text(dc, app.fBody, C_TEXT, label, &tr, DT_WORDBREAK);
+        if (focus) DrawFocusRect(dc, &r);
+    } else if (id == ID_PRIVACY) {
+        text(dc, app.fBody, hot ? C_GOLD_HOT : C_GOLD, label, &r, DT_SINGLELINE | DT_VCENTER);
+        if (focus) DrawFocusRect(dc, &r);
+    }
+    return CDRF_SKIPDEFAULT;
+}
+
+static void setState(State s, const wchar_t *heading) {
+    app.heading = heading;
+    InterlockedExchange(&app.state, (LONG)s);
+    if (app.hwnd) PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0);
 }
 
 static DWORD WINAPI work(LPVOID unused) {
@@ -414,78 +683,185 @@ static DWORD WINAPI work(LPVOID unused) {
     detectRam(&app.specs);
     detectResolution(&app.specs);
     Sleep(700); /* long enough to read the window */
-    describe(app.content, ARRAYSIZE(app.content), &app.specs, t);
-    setText(TDE_CONTENT, app.content);
+    InterlockedExchange(&app.haveSpecs, 1);
 
     Buf body = { .len = 0 };
     putSpecs(&body, &app.specs);
     put(&body, L"&status=done");
-    BOOL sent = FALSE;
+    BOOL sent = FALSE, failed = FALSE;
     if (online) {
-        setText(TDE_MAIN_INSTRUCTION, t->sending);
+        setState(S_SENDING, t->sending);
         sent = postWithRetry(&app.req, body.buf);
     }
     if (!sent) {
         /* No waiting page (or it cannot be reached): open FrameLab with the values in the address fragment. */
         Buf url = { .len = 0 };
         browserUrl(&url, &app.specs, &app.req);
-        if ((INT_PTR)ShellExecuteW(NULL, L"open", url.buf, NULL, NULL, SW_SHOWNORMAL) <= 32) {
-            InterlockedExchange(&app.failed, 1);
-        }
+        if ((INT_PTR)ShellExecuteW(NULL, L"open", url.buf, NULL, NULL, SW_SHOWNORMAL) <= 32) failed = TRUE;
     }
-
-    if (app.dialog) {
-        SendMessageW(app.dialog, TDM_SET_MARQUEE_PROGRESS_BAR, FALSE, 0);
-        SendMessageW(app.dialog, TDM_SET_PROGRESS_BAR_POS, 100, 0);
-        if (app.failed) SendMessageW(app.dialog, TDM_SET_PROGRESS_BAR_STATE, PBST_ERROR, 0);
-    }
-    setText(TDE_MAIN_INSTRUCTION, app.failed ? t->failed : sent ? t->done : t->doneBrowser);
     InterlockedExchange(&app.finishedAt, (LONG)GetTickCount());
+    setState(failed ? S_FAILED : S_DONE, failed ? t->failed : sent ? t->done : t->doneBrowser);
     return 0;
 }
 
-static HRESULT CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LONG_PTR data) {
-    (void)lParam; (void)data;
-    if (msg == TDN_CREATED) {
-        app.dialog = hwnd;
-        SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_MARQUEE, TRUE, 30);
+static void onTick(void) {
+    LONG state = app.state;
+    if (state == S_SCANNING || state == S_SENDING) {
+        app.marquee = (app.marquee + 18) % 1000;
+        InvalidateRect(app.hwnd, &app.rBar, FALSE);
+        return;
+    }
+    LONG finished = app.finishedAt;
+    if (finished && state == S_DONE && !app.holdOpen) {
+        DWORD elapsed = GetTickCount() - (DWORD)finished;
+        if (elapsed >= CLOSE_AFTER_MS) {
+            PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+            return;
+        }
+        wchar_t note[128];
+        swprintf(note, ARRAYSIZE(note), app.t->closing, (int)((CLOSE_AFTER_MS - elapsed + 999) / 1000));
+        if (wcscmp(note, app.note) != 0) {
+            wcscpy(app.note, note);
+            InvalidateRect(app.hwnd, &app.rNote, FALSE);
+        }
+    }
+}
+
+static void darkTitleBar(HWND hwnd) {
+    typedef HRESULT(WINAPI * SetAttr)(HWND, DWORD, LPCVOID, DWORD);
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return;
+    SetAttr set = (SetAttr)(void (*)(void))GetProcAddress(dwm, "DwmSetWindowAttribute");
+    if (set) {
+        BOOL dark = TRUE;
+        if (FAILED(set(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark))))
+            set(hwnd, 19 /* the same before Windows 10 20H1 */, &dark, sizeof(dark));
+        COLORREF caption = C_PAGE, captionText = C_TEXT;
+        set(hwnd, 35 /* DWMWA_CAPTION_COLOR, Windows 11 */, &caption, sizeof(caption));
+        set(hwnd, 36 /* DWMWA_TEXT_COLOR, Windows 11 */, &captionText, sizeof(captionText));
+    }
+}
+
+static LRESULT CALLBACK onWindow(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        app.hwnd = hwnd;
+        app.dpi = windowDpi(hwnd);
+        HINSTANCE inst = ((CREATESTRUCTW *)lParam)->hInstance;
+        app.stats = CreateWindowW(L"BUTTON", app.t->stats, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+                                  0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_STATS, inst, NULL);
+        app.closeBtn = CreateWindowW(L"BUTTON", app.t->close, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                     0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_CLOSE, inst, NULL);
+        app.privacy = CreateWindowW(L"BUTTON", app.t->privacy, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                    0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_PRIVACY, inst, NULL);
+        if (STATS_DEFAULT_ON) SendMessageW(app.stats, BM_SETCHECK, BST_CHECKED, 0);
+        makeFonts();
+        layout(TRUE);
+        darkTitleBar(hwnd);
+        SetTimer(hwnd, TIMER_TICK, 30, NULL);
+        SetFocus(app.closeBtn);
         HANDLE thread = CreateThread(NULL, 0, work, NULL, 0, NULL);
         if (thread) CloseHandle(thread);
-    } else if (msg == TDN_TIMER) {
-        (void)wParam;
-        LONG finished = app.finishedAt;
-        if (finished && !app.failed && !app.holdOpen) {
-            DWORD elapsed = GetTickCount() - (DWORD)finished;
-            if (elapsed >= CLOSE_AFTER_MS) {
-                SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCLOSE, 0);
-            } else {
-                wchar_t closing[128], footer[768];
-                swprintf(closing, ARRAYSIZE(closing), app.t->closing, (int)((CLOSE_AFTER_MS - elapsed + 999) / 1000));
-                swprintf(footer, ARRAYSIZE(footer), L"%ls %ls", closing, app.privacyLink);
-                SendMessageW(hwnd, TDM_UPDATE_ELEMENT_TEXT, TDE_FOOTER, (LPARAM)footer);
-            }
-        }
-    } else if (msg == TDN_VERIFICATION_CLICKED) {
-        /* Deciding about the statistics takes a moment: stop the countdown and keep only the privacy note. */
-        if (!InterlockedExchange(&app.holdOpen, 1)) {
-            wchar_t footer[1024];
-            swprintf(footer, ARRAYSIZE(footer), L"%ls %ls", app.t->footer, app.privacyLink);
-            SendMessageW(hwnd, TDM_UPDATE_ELEMENT_TEXT, TDE_FOOTER, (LPARAM)footer);
-        }
-    } else if (msg == TDN_HYPERLINK_CLICKED) {
-        /* The only link is our own privacy policy; open web addresses only. */
-        const wchar_t *href = (const wchar_t *)lParam;
-        if (href && (wcsncmp(href, L"https://", 8) == 0 || wcsncmp(href, L"http://", 7) == 0))
-            ShellExecuteW(NULL, L"open", href, NULL, NULL, SW_SHOWNORMAL);
-    } else if (msg == TDN_DESTROYED) {
-        app.dialog = NULL;
+        return 0;
     }
-    return S_OK;
+    case WM_APP_UPDATE:
+        if (app.state == S_FAILED || app.state == S_DONE) app.note[0] = L'\0';
+        layout(TRUE);
+        return 0;
+    case WM_TIMER:
+        onTick();
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == ID_CLOSE || LOWORD(wParam) == IDCANCEL) {
+            DestroyWindow(hwnd);
+        } else if (LOWORD(wParam) == ID_STATS && HIWORD(wParam) == BN_CLICKED) {
+            /* Deciding about the statistics takes a moment: stop the countdown. */
+            InterlockedExchange(&app.holdOpen, 1);
+            app.note[0] = L'\0';
+            InvalidateRect(hwnd, NULL, FALSE);
+        } else if (LOWORD(wParam) == ID_PRIVACY) {
+            ShellExecuteW(NULL, L"open", app.privacyUrl, NULL, NULL, SW_SHOWNORMAL);
+        }
+        return 0;
+    case WM_NOTIFY: {
+        NMHDR *h = (NMHDR *)lParam;
+        if (h->code == NM_CUSTOMDRAW && (h->idFrom == ID_STATS || h->idFrom == ID_CLOSE || h->idFrom == ID_PRIVACY))
+            return drawButton((NMCUSTOMDRAW *)lParam);
+        break;
+    }
+    case WM_SETCURSOR:
+        if ((HWND)wParam == app.privacy || (HWND)wParam == app.closeBtn) {
+            SetCursor(LoadCursorW(NULL, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_DPICHANGED: {
+        app.dpi = HIWORD(wParam);
+        makeFonts();
+        RECT *r = (RECT *)lParam;
+        SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        layout(TRUE);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        paint(hwnd);
+        return 0;
+    case WM_CTLCOLORBTN: {
+        static HBRUSH page;
+        if (!page) page = CreateSolidBrush(C_PAGE);
+        return (LRESULT)page;
+    }
+    case WM_DESTROY:
+        app.statsChecked = SendMessageW(app.stats, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        KillTimer(hwnd, TIMER_TICK);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static BOOL runWindow(HINSTANCE inst) {
+    WNDCLASSEXW wc = {
+        .cbSize = sizeof(wc), .lpfnWndProc = onWindow, .hInstance = inst,
+        .hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0),
+        .hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0),
+        .hCursor = LoadCursorW(NULL, IDC_ARROW), .hbrBackground = NULL, .lpszClassName = L"FrameLabDetect",
+    };
+    if (!RegisterClassExW(&wc)) return FALSE;
+    app.heading = app.t->scanning;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, app.t->title, style, CW_USEDEFAULT, CW_USEDEFAULT, 480, 480,
+                                NULL, NULL, inst, NULL);
+    if (!hwnd) return FALSE;
+    /* Centre on the monitor under the mouse, where the browser that downloaded us usually is. */
+    POINT pt;
+    GetCursorPos(&pt);
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
+    RECT wr;
+    GetWindowRect(hwnd, &wr);
+    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    SetWindowPos(hwnd, NULL, (mi.rcWork.left + mi.rcWork.right - w) / 2, (mi.rcWork.top + mi.rcWork.bottom - h) / 2, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER);
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    SetForegroundWindow(hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!IsWindow(hwnd)) break;
+    }
+    return TRUE;
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
     (void)prev; (void)show;
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
@@ -511,56 +887,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
         return 0;
     }
 
-    /* Placeholder lines keep the window the same size when the values arrive. */
-    Specs empty = { 0 };
-    describe(app.content, ARRAYSIZE(app.content), &empty, t);
-    for (wchar_t *p = app.content; (p = wcsstr(p, t->unknown)) != NULL; ) {
-        size_t n = wcslen(t->unknown);
-        memmove(p + 1, p + n, (wcslen(p + n) + 1) * sizeof(wchar_t));
-        *p = L'…';
-    }
+    swprintf(app.privacyUrl, ARRAYSIZE(app.privacyUrl), L"%ls/%ls/privacy", app.req.site, LOCALE_CODE[app.req.lang]);
 
-    swprintf(app.privacyLink, ARRAYSIZE(app.privacyLink), L"<a href=\"%ls/%ls/privacy\">%ls</a>",
-             app.req.site, LOCALE_CODE[app.req.lang], t->privacy);
-    wchar_t footer[1024];
-    swprintf(footer, ARRAYSIZE(footer), L"%ls %ls", t->footer, app.privacyLink);
-
-    TASKDIALOGCONFIG cfg = {
-        .cbSize = sizeof(cfg),
-        .hInstance = inst,
-        .dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SHOW_MARQUEE_PROGRESS_BAR | TDF_CALLBACK_TIMER |
-                   TDF_SIZE_TO_CONTENT | TDF_USE_HICON_MAIN | TDF_ENABLE_HYPERLINKS |
-                   (STATS_DEFAULT_ON ? TDF_VERIFICATION_FLAG_CHECKED : 0),
-        .dwCommonButtons = TDCBF_CLOSE_BUTTON,
-        .pszWindowTitle = t->title,
-        .pszMainInstruction = t->scanning,
-        .pszContent = app.content,
-        .pszFooter = footer,
-        .pszFooterIcon = TD_INFORMATION_ICON,
-        .pszVerificationText = t->stats,
-        .pfCallback = onDialog,
-    };
-    cfg.hMainIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
-    if (!cfg.hMainIcon) {
-        cfg.dwFlags &= ~TDF_USE_HICON_MAIN;
-        cfg.pszMainIcon = TD_INFORMATION_ICON;
-    }
-
-    BOOL statsChecked = FALSE;
-    if (SUCCEEDED(TaskDialogIndirect(&cfg, NULL, NULL, &statsChecked))) {
-        /* Statistics only with the box ticked, and only once the scan has finished. */
-        if (statsChecked && app.finishedAt) {
+    if (runWindow(inst)) {
+        /* Statistics only with the box ticked (read before the window went away), and only once the scan has finished. */
+        if (app.statsChecked && app.finishedAt) {
             Buf body = { .len = 0 };
             putSpecs(&body, &app.specs);
             postTo(&app.req, L"/api/detect-stats", body.buf);
         }
     } else {
-        /* Very old or stripped-down systems without the task dialog: do the work, then a plain message box. */
+        /* The window could not be created: do the work, then a plain message box. */
         work(NULL);
+        wchar_t content[2048];
+        describe(content, ARRAYSIZE(content), &app.specs, t);
         wchar_t text[2600];
-        swprintf(text, ARRAYSIZE(text), L"%ls\n\n%ls\n%ls: %ls/%ls/privacy", app.content, t->footer, t->privacy,
-                 app.req.site, LOCALE_CODE[app.req.lang]);
-        MessageBoxW(NULL, text, app.failed ? t->failed : t->title, MB_OK | (app.failed ? MB_ICONWARNING : MB_ICONINFORMATION));
+        swprintf(text, ARRAYSIZE(text), L"%ls\n\n%ls\n%ls: %ls", content, t->footer, t->privacy, app.privacyUrl);
+        MessageBoxW(NULL, text, app.state == S_FAILED ? t->failed : t->title, MB_OK | (app.state == S_FAILED ? MB_ICONWARNING : MB_ICONINFORMATION));
     }
     CoUninitialize();
     return 0;
