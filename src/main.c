@@ -18,10 +18,10 @@
  * stay real Windows controls (keyboard, screen readers), only drawn in these colours; the title bar turns dark where
  * Windows allows it. If the window cannot be created, a plain message box shows the result instead.
  *
- * Optional statistics: the window has a "Send anonymous hardware statistics" checkbox, unticked by default
- * (STATS_DEFAULT_ON). Only if the user ticks it are the same values sent once more, without the code, to
- * <site>/api/detect-stats when the window closes. Ticking or unticking it stops the countdown, so there is time
- * to decide.
+ * Statistics: the window has a "Send anonymous hardware statistics" checkbox, ticked by default since 1.4.0
+ * (STATS_DEFAULT_ON). While it stays ticked, the same values are sent once more, without the code, to
+ * <site>/api/detect-stats when the window closes, also when it closes by itself. Unticking it sends nothing.
+ * Touching the checkbox stops the countdown, so there is time to decide.
  *
  * --print      writes the fallback address to standard output instead (testing, support)
  * --site URL   talks to another FrameLab address, e.g. a local development server
@@ -44,8 +44,8 @@
 #define MAX_GPUS 3
 #define CODE_LEN 16
 #define CLOSE_AFTER_MS 8000
-#define STATS_DEFAULT_ON 0 /* statistics need an explicit tick (GDPR consent; SignPath: nothing sent unless requested) */
-#define USER_AGENT L"FrameLab-Detect/1.3"
+#define STATS_DEFAULT_ON 1 /* ticked by default since 1.4.0; the user can untick it before the window closes */
+#define USER_AGENT L"FrameLab-Detect/1.4"
 
 typedef enum { L_EN, L_UK, L_DE, L_RU } Lang;
 
